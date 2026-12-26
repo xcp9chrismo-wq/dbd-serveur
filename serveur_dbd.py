@@ -112,10 +112,13 @@ class Comptes:
         c["vu"] = time.time(); self.sauver(); return OK_CONNECTE
 
 
+SILENCE_MAX = 60        # secondes sans aucun message d'un joueur placé dans un serveur : il est retiré
+
+
 class Joueur:
     def __init__(self, ws):
         self.ws = ws; self.salle = None; self.nom = ""; self.pseudo = None; self.rates = []
-        self.partie = None; self.role = None; self.var_place = None; self.dernier = ""; self.n = 0
+        self.partie = None; self.role = None; self.var_place = None; self.dernier = ""; self.n = 0; self.vu = time.time()
 
 
 class Partie:
@@ -198,6 +201,8 @@ class Serveur:
                 ouverts = [p for p in salle["parties"] if not p.en_jeu and p.libres(role) > 0]
                 if not ouverts: break
                 p = max(ouverts, key=lambda p: (len(p.membres), PLACES[0] - p.libres(0), -p.numero))
+                log("placement %s (%s) -> serveur %d ; occupés : %s" % (f[0].nom or "?", "tueur" if role == 0 else "survivant", p.numero,
+                    ", ".join("%d:%s%s" % (q.numero, "+".join((m.nom or "?") + ("[T]" if m.role == 0 else "") for m in q.membres), "(en jeu)" if q.en_jeu else "") for q in salle["parties"] if q.membres) or "aucun"))
                 self.entrer(salle, f.pop(0), p)
         self.annoncer_files(salle)
 
@@ -281,13 +286,18 @@ class Serveur:
         return False
 
     async def recevoir(self, j, msg):
+        j.vu = time.time()
         m = msg.get("method")
         if m == "handshake":
             pid = str(msg.get("project_id", ""))[:100]
             salle = self.salles.setdefault(pid, {"vars": {}, "joueurs": set(), "parties": [Partie(i + 1) for i in range(self.serveurs)], "files": [[], []], "durees": []})
             if len(salle["joueurs"]) >= MAX_JOUEURS_PAR_SALLE:
                 await j.ws.close(4003, "salle pleine"); return
-            j.salle = salle; j.nom = str(msg.get("user", ""))[:40]; salle["joueurs"].add(j)
+            j.salle = salle; j.nom = str(msg.get("user", ""))[:40]
+            # la même fenêtre qui se reconnecte (même nom) : l'ancienne connexion libère sa place tout de suite
+            for o in [o for o in list(salle["joueurs"]) if j.nom and o is not j and o.nom == j.nom]:
+                self.chasser(salle, o, "reconnecté")
+            salle["joueurs"].add(j)
             lignes = [json.dumps({"method": "set", "name": n, "value": v}) for n, v in salle["vars"].items()]
             bonjour = (BONJOUR_TOUT if self.serveurs else BONJOUR_COMPTES) if self.comptes is not None else (BONJOUR_FILES if self.serveurs else None)
             if bonjour: lignes.append(json.dumps({"method": "set", "name": VAR_REPONSE, "value": bonjour}))
@@ -352,11 +362,26 @@ class Serveur:
             await asyncio.sleep(3600)
             if self.comptes is not None: self.comptes.purger()
 
+    def chasser(self, salle, o, raison):
+        """un joueur fantôme (plus de nouvelles) libère sa place tout de suite, au lieu de la bloquer"""
+        log("%s retiré (%s)" % (o.pseudo or o.nom or "?", raison))
+        salle["joueurs"].discard(o)
+        if o.role is not None:
+            if o in salle["files"][o.role]: salle["files"][o.role].remove(o)
+            self.sortir(salle, o, prevenir=False); o.role = None
+        o.salle = None
+        try: asyncio.ensure_future(o.ws.close(4004, raison))
+        except Exception: pass
+        self.placer(salle)
+
     async def horloge(self):
-        """toutes les 2 secondes : la position et l'attente de ceux qui sont dans une file"""
+        """toutes les 2 secondes : la position et l'attente de ceux qui sont dans une file, et les fantômes mis dehors"""
         while True:
             await asyncio.sleep(2)
-            for salle in self.salles.values():
+            maintenant = time.time()
+            for salle in list(self.salles.values()):
+                for o in [o for o in list(salle["joueurs"]) if o.partie is not None and maintenant - o.vu > SILENCE_MAX]:
+                    self.chasser(salle, o, "silencieux depuis %d s" % (maintenant - o.vu))
                 if salle["files"][0] or salle["files"][1]: self.annoncer_files(salle)
 
 
@@ -382,9 +407,9 @@ async def main():
         except Exception:
             return None
     try:
-        service = websockets.serve(srv.connexion, a.hote, a.port, max_size=2 ** 20, ping_interval=20, ping_timeout=20, process_request=visite)
+        service = websockets.serve(srv.connexion, a.hote, a.port, max_size=2 ** 20, ping_interval=10, ping_timeout=10, process_request=visite)
     except TypeError:
-        service = websockets.serve(srv.connexion, a.hote, a.port, max_size=2 ** 20, ping_interval=20, ping_timeout=20)
+        service = websockets.serve(srv.connexion, a.hote, a.port, max_size=2 ** 20, ping_interval=10, ping_timeout=10)
     async with service:
         await asyncio.Future()
 
