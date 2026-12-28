@@ -20,10 +20,14 @@ Lancement :   pip install websockets
               python3 serveur_dbd.py --serveurs 12   (nombre de parties en même temps : 20 par défaut, soit 100 joueurs)
               python3 serveur_dbd.py --sans-files    (un seul salon pour tout le monde, comme avant)
 
+Statistiques : à la fin de chaque partie, le jeu envoie un résumé anonyme (préfixe 8 dans ☁ rq, jamais relayé). Elles sont écrites dans
+stats.jsonl (ou --stats / variable STATS_FICHIER) et se lisent sur https://<serveur>/stats?cle=<STATS_CLE> (voir stats_dbd.py).
+
 Sur internet, il doit être servi en wss:// (derrière un hébergeur ou un proxy qui fait le TLS).
 Les mots de passe ne sont jamais écrits tels quels : seul un hachage salé (PBKDF2) est enregistré.
 """
 import argparse, asyncio, hashlib, hmac, json, os, re, secrets, sys, time
+from urllib.parse import urlparse, parse_qs
 
 try:
     import websockets
@@ -119,12 +123,14 @@ class Joueur:
     def __init__(self, ws):
         self.ws = ws; self.salle = None; self.nom = ""; self.pseudo = None; self.rates = []
         self.partie = None; self.role = None; self.var_place = None; self.dernier = ""; self.n = 0; self.vu = time.time()
+        self.cle_partie = None; self.stats_t = 0.0      # (statistiques) la dernière partie en ligne commencée, le dernier résumé reçu
 
 
 class Partie:
     """un serveur de jeu : ses variables, ses joueurs (1 tueur et 4 survivants au plus)"""
     def __init__(self, numero):
         self.numero = numero; self.vars = {}; self.membres = []; self.en_jeu = False; self.debut = 0.0
+        self.cle = None; self.joueurs0 = 0; self.departs = 0     # (statistiques)
 
     def libres(self, role):
         return PLACES[role] - sum(1 for m in self.membres if m.role == role)
@@ -136,6 +142,7 @@ class Serveur:
         self.serveurs = serveurs        # 0 : pas de files d'attente, un seul salon pour tout le monde
         self.salles = {}                # identifiant du projet -> {'vars': {...}, 'joueurs': set(), 'parties': [...], 'files': [[], []], 'durees': [...]}
         self.latence = 0; self.attente = {}
+        self.stats = None               # Stats (stats_dbd.py), ou None
 
     # ------------------------------------------------------------ serveurs de jeu et files d'attente
     def diffuser(self, joueurs, nom, valeur):
@@ -185,6 +192,7 @@ class Serveur:
         p = j.partie
         if p is None: return
         p.membres.remove(j); j.partie = None
+        if p.en_jeu: p.departs += 1
         if j.var_place:
             p.vars[j.var_place] = "0"; self.diffuser(p.membres, j.var_place, "0")
             if j.var_place == "☁ k0" and p.en_jeu: self.fin_partie(salle, p, tourner=False)
@@ -209,6 +217,9 @@ class Serveur:
     def fin_partie(self, salle, p, tourner=True):
         if p.en_jeu and time.time() - p.debut > 60:
             salle["durees"].append(time.time() - p.debut); del salle["durees"][:-20]
+        if p.en_jeu and self.stats is not None and p.cle:
+            try: self.stats.partie_serveur(p.cle, time.time() - p.debut, p.joueurs0, p.departs, not tourner)
+            except Exception as e: log("stats :", e)
         p.en_jeu = False
         if not tourner: return
         # du monde attend ce rôle : ceux qui viennent de jouer repassent derrière eux
@@ -310,6 +321,7 @@ class Serveur:
             valeur = str(valeur)
             if len(valeur) > LONGUEUR_MAX or not VALEUR_OK.match(valeur): return
             if nom == VAR_DEMANDE:
+                if valeur[0] == "8": return self.resume(j, valeur)
                 if self.serveurs and valeur[0] in "34": return await self.file(j, valeur)
                 if self.comptes is not None: return await self.demande(j, valeur)
                 return
@@ -328,7 +340,10 @@ class Serveur:
                 self.diffuser([o for o in p.membres if o is not j], nom, valeur)
                 if nom == "☁ k0":
                     if valeur[0] == "3" and not p.en_jeu:
-                        p.en_jeu = True; p.debut = time.time(); log("serveur %d : la partie commence (%d joueurs)" % (p.numero, len(p.membres))); self.annoncer_files(j.salle)
+                        p.en_jeu = True; p.debut = time.time()
+                        p.cle = "s%d-%d" % (p.numero, int(p.debut)); p.joueurs0 = len(p.membres); p.departs = 0
+                        for m in p.membres: m.cle_partie = (p.cle, p.debut)
+                        log("serveur %d : la partie commence (%d joueurs)" % (p.numero, len(p.membres))); self.annoncer_files(j.salle)
                     elif valeur[0] != "3" and p.en_jeu:
                         log("serveur %d : partie finie après %d s" % (p.numero, time.time() - p.debut)); self.fin_partie(j.salle, p)
                 return
@@ -336,6 +351,16 @@ class Serveur:
             j.salle["vars"][nom] = valeur
             self.diffuser([o for o in j.salle["joueurs"] if o is not j], nom, valeur)
         # (rename / delete : le jeu ne s'en sert pas)
+
+    def resume(self, j, valeur):
+        """(statistiques) le résumé de fin de partie d'un joueur : écrit dans le fichier, jamais relayé ; une erreur ici ne touche pas au jeu"""
+        if self.stats is None: return
+        maintenant = time.time()
+        if maintenant - j.stats_t < 20: return          # un seul résumé par partie et par joueur
+        j.stats_t = maintenant
+        cle = j.cle_partie[0] if j.cle_partie and maintenant - j.cle_partie[1] < 4 * 3600 else None
+        try: self.stats.paquet(valeur, cle)
+        except Exception as e: log("stats :", e)
 
     async def connexion(self, ws, *_):
         j = Joueur(ws)
@@ -389,13 +414,21 @@ async def main():
     ap = argparse.ArgumentParser(description="Serveur DBD Killer : variables cloud + comptes")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 9080)))
     ap.add_argument("--hote", default="0.0.0.0")
-    ap.add_argument("--comptes", default="comptes.json", help="fichier où les comptes sont enregistrés")
+    ap.add_argument("--comptes", default=os.environ.get("COMPTES_FICHIER", "comptes.json"), help="fichier où les comptes sont enregistrés")
+    ap.add_argument("--stats", default=os.environ.get("STATS_FICHIER", "stats.jsonl"), help="fichier des statistiques ('' : pas de statistiques)")
     ap.add_argument("--sans-comptes", action="store_true", help="pas de comptes : un pseudo suffit")
     ap.add_argument("--serveurs", type=int, default=int(os.environ.get("SERVEURS", SERVEURS)), help="parties en même temps (5 joueurs chacune)")
     ap.add_argument("--sans-files", action="store_true", help="un seul salon pour tout le monde, sans files d'attente")
     ap.add_argument("--latence", type=float, default=0, help="(tests) retard ajouté à chaque envoi, en secondes")
     a = ap.parse_args()
     srv = Serveur(None if a.sans_comptes else Comptes(a.comptes), 0 if a.sans_files else max(1, min(99, a.serveurs))); srv.latence = a.latence
+    if a.stats:
+        try:
+            import stats_dbd
+            srv.stats = stats_dbd.Stats(a.stats, log); log("statistiques :", a.stats)
+        except Exception as e:
+            log("statistiques désactivées :", e)
+    cle_stats = os.environ.get("STATS_CLE", "")
     asyncio.get_running_loop().create_task(srv.menage()); asyncio.get_running_loop().create_task(srv.horloge())
     log("serveur prêt sur le port", a.port, "(sans comptes)" if a.sans_comptes else "(comptes : %s, %d enregistrés)" % (a.comptes, len(srv.comptes.data)),
         "- %d serveurs de jeu, %d joueurs en même temps" % (srv.serveurs, 5 * srv.serveurs) if srv.serveurs else "- un seul salon")
@@ -403,8 +436,21 @@ async def main():
     def visite(connexion, requete):
         try:
             if requete.headers.get("Upgrade", "").lower() != "websocket":
+                u = urlparse(requete.path)
+                if u.path.rstrip("/") == "/stats":
+                    q = parse_qs(u.query); cle = (q.get("cle") or [""])[0]
+                    if not cle_stats or srv.stats is None or not hmac.compare_digest(cle.encode(), cle_stats.encode()):
+                        return connexion.respond(404, "Introuvable\n")
+                    v = (q.get("v") or [""])[0]
+                    corps = srv.stats.tableau(int(v) if v.isdigit() else None, cle)
+                    rep = connexion.respond(200, corps)
+                    del rep.headers["Content-Type"]
+                    rep.headers["Content-Type"] = "text/html; charset=utf-8"
+                    rep.headers["Cache-Control"] = "no-store"
+                    return rep
                 return connexion.respond(200, "Serveur Dead by Nightlight en marche\n")
-        except Exception:
+        except Exception as e:
+            log("visite :", e)
             return None
     try:
         service = websockets.serve(srv.connexion, a.hote, a.port, max_size=2 ** 20, ping_interval=10, ping_timeout=10, process_request=visite)
