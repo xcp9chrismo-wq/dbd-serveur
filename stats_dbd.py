@@ -176,7 +176,7 @@ def page(M, R, P, version, versions, cle=""):
     # ---- résumé
     joueurs = {x["pid"] for x in R}
     srv = [p for p in P.values()]
-    kpi = [("Parties", total), ("Joueurs uniques", len(joueurs)), ("Parties par joueur", moy(len(R), len(joueurs))),
+    kpi = [("Parties", total), ("Joueurs uniques", len(joueurs)), ("Parties par joueur", moy(len({(x["pid"], x["cle"]) for x in R}), len(joueurs))),
            ("Taux d'élimination", pct(sum(morts(x) for x in M), 4 * total)), ("Durée moyenne", moy(sum(x["duree"] for x in M) / 60.0, total) + " min"),
            ("Déconnexions / partie", moy(sum(decos(x) for x in M), total, "%.2f")),
            ("Parties en ligne interrompues", "%d sur %d" % (sum(1 for p in srv if p["interrompue"]), len(srv)))]
@@ -187,7 +187,7 @@ def page(M, R, P, version, versions, cle=""):
         par_jour[x["jour"]].add(x["pid"]); premier[x["pid"]] = min(premier.get(x["pid"], x["jour"]), x["jour"])
     jours = sorted(par_jour)[-21:]
     h += tab("Joueurs actifs par jour", ["Jour", "Joueurs", "Nouveaux", "Parties"],
-             [[j, len(par_jour[j]), sum(1 for p in par_jour[j] if premier[p] == j), sum(1 for x in R if x["jour"] == j)] for j in reversed(jours)])
+             [[j, len(par_jour[j]), sum(1 for p in par_jour[j] if premier[p] == j), len({x["cle"] for x in R if x["jour"] == j})] for j in reversed(jours)])
     import datetime
     def plus(j, n): return (datetime.date.fromisoformat(j) + datetime.timedelta(days=n)).isoformat()
     auj = jour(time.time()); vus = defaultdict(set)
